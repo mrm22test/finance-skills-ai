@@ -58,6 +58,7 @@ class AnalyzeRequest(BaseModel):
     query: str = Field(..., min_length=3, max_length=4000)
     include_chart: bool = True
     require_hitl: bool = False
+    prior_turns_fallback: list[dict[str, Any]] | None = None
 
 
 class ResumeRequest(BaseModel):
@@ -115,6 +116,32 @@ def _verify_session_token(token: str | None, secret_key: str) -> str | None:
         return None
     sub = str(payload.get("sub") or "").strip()
     return sub or None
+
+
+def _sanitize_prior_turns_fallback(raw_turns: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Clamp client-supplied prior turn hints when stateless serverless storage hits a cold container."""
+    if not raw_turns:
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_turns[-4:]:
+        if not isinstance(item, dict):
+            continue
+        query = str(item.get("query") or "").strip()[:500]
+        if not query:
+            continue
+        cleaned.append(
+            {
+                "query": query,
+                "fiscal_quarter": str(item.get("fiscal_quarter") or "")[:32],
+                "external_entities": [str(x)[:64] for x in (item.get("external_entities") or [])[:8]],
+                "resolved_symbols": [str(x)[:32] for x in (item.get("resolved_symbols") or [])[:12]],
+                "currencies": [str(x)[:16] for x in (item.get("currencies") or [])[:6]],
+                "clarification_asked": bool(item.get("clarification_asked", False)),
+                "selected_branches": [str(x)[:32] for x in (item.get("selected_branches") or [])[:4]],
+                "summary": str(item.get("summary") or "")[:500],
+            }
+        )
+    return cleaned
 
 
 def _compact_sse_chunk(chunk: Any, *, charts_already_streamed: bool) -> dict[str, Any] | None:
@@ -437,7 +464,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             user_id=req.user_id,
             session_id=req.session_id,
             limit=4,
-        )
+        ) or _sanitize_prior_turns_fallback(req.prior_turns_fallback)
         initial_state = _build_initial_state(
             trace_id=trace_id,
             thread_id=thread_id,
@@ -578,7 +605,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             user_id=req.user_id,
             session_id=req.session_id,
             limit=4,
-        )
+        ) or _sanitize_prior_turns_fallback(req.prior_turns_fallback)
         initial_state = _build_initial_state(
             trace_id=trace_id,
             thread_id=thread_id,

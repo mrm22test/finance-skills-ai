@@ -193,6 +193,104 @@ function chartKey(spec: PlotlySpec): string {
   return `${ref}::${title}`;
 }
 
+const LOCAL_SESSION_INDEX_KEY = `finops_session_index_v1:${TENANT_ID}:${USER_ID}`;
+
+function localSessionStorageKey(sid: string): string {
+  return `finops_session_v1:${TENANT_ID}:${USER_ID}:${sid}`;
+}
+
+function readLocalSessionTurns(sid: string): ChatTurn[] {
+  if (typeof window === "undefined" || !sid) return [];
+  try {
+    const raw = window.localStorage.getItem(localSessionStorageKey(sid));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ChatTurn[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalSessionTurns(sid: string, sessionTurns: ChatTurn[]): void {
+  if (typeof window === "undefined" || !sid) return;
+  const stableTurns = sessionTurns.filter((t) => t.status !== "running");
+  if (stableTurns.length === 0) return;
+  try {
+    window.localStorage.setItem(localSessionStorageKey(sid), JSON.stringify(stableTurns));
+    const idxRaw = window.localStorage.getItem(LOCAL_SESSION_INDEX_KEY);
+    const prevIdx: string[] = idxRaw ? JSON.parse(idxRaw) : [];
+    const nextIdx = [sid, ...prevIdx.filter((item) => item !== sid)].slice(0, 10);
+    for (const evicted of prevIdx.filter((item) => !nextIdx.includes(item))) {
+      window.localStorage.removeItem(localSessionStorageKey(evicted));
+    }
+    window.localStorage.setItem(LOCAL_SESSION_INDEX_KEY, JSON.stringify(nextIdx));
+  } catch {
+    // Ignore localStorage quota/privacy-mode errors
+  }
+}
+
+function removeLocalSessionTurns(sid: string): void {
+  if (typeof window === "undefined" || !sid) return;
+  try {
+    window.localStorage.removeItem(localSessionStorageKey(sid));
+    const idxRaw = window.localStorage.getItem(LOCAL_SESSION_INDEX_KEY);
+    if (idxRaw) {
+      const prevIdx: string[] = JSON.parse(idxRaw);
+      window.localStorage.setItem(
+        LOCAL_SESSION_INDEX_KEY,
+        JSON.stringify(prevIdx.filter((item) => item !== sid))
+      );
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function buildPriorTurnsFallback(prevTurns: ChatTurn[]): Record<string, unknown>[] {
+  return prevTurns
+    .filter((t) => t.status !== "running" && t.status !== "error")
+    .slice(-4)
+    .map((t) => {
+      let fiscalQuarter = t.telemetry.fiscalQuarter ?? "";
+      let externalEntities: string[] = [...(t.telemetry.externalEntities ?? [])];
+      const resolvedSymbols: string[] = [...(t.telemetry.resolvedSymbols ?? [])];
+      for (const ev of t.events || []) {
+        if (ev.type === "route" && ev.data && typeof ev.data === "object") {
+          const fq = (ev.data as { fiscal_quarter?: unknown }).fiscal_quarter;
+          if (typeof fq === "string" && fq) fiscalQuarter = fq;
+          const ents = (ev.data as { external_entities?: unknown }).external_entities;
+          if (externalEntities.length === 0 && Array.isArray(ents)) {
+            externalEntities = ents.map((e) => String(e));
+          }
+        } else if (
+          ev.label === "Market Tickers Resolved" &&
+          ev.data &&
+          typeof ev.data === "object"
+        ) {
+          const syms = (ev.data as { sample_symbols?: unknown }).sample_symbols;
+          if (Array.isArray(syms)) {
+            for (const s of syms) {
+              const str = String(s).trim();
+              if (str && !resolvedSymbols.includes(str)) resolvedSymbols.push(str);
+            }
+          }
+        }
+      }
+      return {
+        query: t.query,
+        fiscal_quarter: fiscalQuarter,
+        external_entities: externalEntities,
+        resolved_symbols: resolvedSymbols,
+        currencies: t.telemetry.currencies ?? [],
+        clarification_asked: Boolean(
+          t.clarificationQuestions && t.clarificationQuestions.length > 0
+        ),
+        selected_branches: t.telemetry.selectedBranches ?? [],
+        summary: (t.narrative || "").slice(0, 500),
+      };
+    });
+}
+
 export default function HomePage() {
   const [verifiedSkills, setVerifiedSkills] = useState<Record<string, string>>({});
   const [envName, setEnvName] = useState<string>("loading");
@@ -334,12 +432,47 @@ export default function HomePage() {
   const loadSavedSession = useCallback(
     async (sid: string) => {
       setErrorState(null);
+      const cachedTurns = readLocalSessionTurns(sid);
+
+      const applyRestoredTurns = (restoredTurns: ChatTurn[]) => {
+        const latest = restoredTurns[restoredTurns.length - 1];
+        setSessionId(sid);
+        setQuery(latest.query);
+        setIncludeChart(latest.includeChart);
+        setRequireHitl(latest.requireHitl);
+        setTurns(restoredTurns);
+        setActiveTurnId(latest.id);
+        setTraceScope("all");
+        setFollowUpQuery("");
+        setErrorState(latest.errorState);
+        setActiveTab("briefing");
+        setShowHistoryDrawer(false);
+
+        if (typeof window !== "undefined") {
+          const url = new URL(window.location.href);
+          url.searchParams.set("session", sid);
+          window.history.replaceState({}, "", url.toString());
+        }
+      };
+
       try {
         const res = await fetch(`/api/v1/chats/${TENANT_ID}/${USER_ID}/${sid}`, {
           credentials: "include",
           headers: buildAuthHeaders(),
         });
         if (!res.ok) {
+          if (res.status === 404 && cachedTurns.length > 0) {
+            applyRestoredTurns(cachedTurns);
+            return;
+          }
+          if (res.status === 404) {
+            startNewChat();
+            setErrorState({
+              title: "Session Expired on Serverless Instance",
+              detail: `Saved session '${sid}' was not found on this container (ephemeral SQLite resets on new deploys). Started a fresh session.`,
+            });
+            return;
+          }
           const errBody = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
           setErrorState({
             title: errorTitleForStatus(res.status),
@@ -349,10 +482,13 @@ export default function HomePage() {
         }
         const detail = await res.json();
         const rawRuns = Array.isArray(detail.runs) ? detail.runs : [];
-        if (rawRuns.length === 0) return;
+        if (rawRuns.length === 0) {
+          if (cachedTurns.length > 0) applyRestoredTurns(cachedTurns);
+          return;
+        }
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const restoredTurns: ChatTurn[] = rawRuns.map((run: any, idx: number) => {
+        const serverTurns: ChatTurn[] = rawRuns.map((run: any, idx: number) => {
           const rawImg = run.validated_images;
           let restoredImage: ValidatedImage | null = null;
           if (rawImg && typeof rawImg === "object") {
@@ -408,38 +544,39 @@ export default function HomePage() {
           };
         });
 
-        const latest = restoredTurns[restoredTurns.length - 1];
-        setSessionId(sid);
-        setQuery(latest.query);
-        setIncludeChart(latest.includeChart);
-        setRequireHitl(latest.requireHitl);
-        setTurns(restoredTurns);
-        setActiveTurnId(latest.id);
-        setTraceScope("all");
-        setFollowUpQuery("");
-        setErrorState(latest.errorState);
-        setActiveTab("briefing");
-        setShowHistoryDrawer(false);
+        // Merge with browser-cached turns for the same session (keeps multi-turn history intact across serverless containers).
+        const serverKeys = new Set(
+          serverTurns.map((t) => String(t.telemetry.traceId || t.id))
+        );
+        const missingCached = cachedTurns.filter(
+          (c) => !serverKeys.has(String(c.telemetry.traceId || c.id))
+        );
+        const mergedTurns = [...missingCached, ...serverTurns].sort((a, b) => {
+          const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+          const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+          return ta - tb;
+        });
 
-        if (typeof window !== "undefined") {
-          const url = new URL(window.location.href);
-          url.searchParams.set("session", sid);
-          window.history.replaceState({}, "", url.toString());
-        }
+        applyRestoredTurns(mergedTurns);
         await refreshAudit(sid);
       } catch (err) {
+        if (cachedTurns.length > 0) {
+          applyRestoredTurns(cachedTurns);
+          return;
+        }
         setErrorState({
           title: "Failed to Load Saved Chat",
           detail: err instanceof Error ? err.message : String(err),
         });
       }
     },
-    [buildAuthHeaders, refreshAudit]
+    [buildAuthHeaders, refreshAudit, startNewChat]
   );
 
   const deleteSavedSession = useCallback(
     async (sid: string) => {
       try {
+        removeLocalSessionTurns(sid);
         const res = await fetch(`/api/v1/chats/${TENANT_ID}/${USER_ID}/${sid}`, {
           method: "DELETE",
           credentials: "include",
@@ -457,6 +594,12 @@ export default function HomePage() {
     },
     [buildAuthHeaders, sessionId, startNewChat]
   );
+
+  useEffect(() => {
+    if (turns.length > 0 && turns.some((t) => t.status !== "running")) {
+      writeLocalSessionTurns(sessionId, turns);
+    }
+  }, [sessionId, turns]);
 
   useEffect(() => {
     refreshHealth();
@@ -643,6 +786,7 @@ export default function HomePage() {
           query: activeQuery,
           include_chart: activeIncludeChart,
           require_hitl: activeRequireHitl,
+          ...(isFollowUp ? { prior_turns_fallback: buildPriorTurnsFallback(turns) } : {}),
         }),
       });
 

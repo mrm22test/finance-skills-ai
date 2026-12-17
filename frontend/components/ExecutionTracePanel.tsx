@@ -95,6 +95,8 @@ export interface RunTelemetry {
   selectedBranches: string[];
   completedBranches: string[];
   llmMode?: string;
+  fiscalQuarter?: string;
+  externalEntities?: string[];
   resolvedSymbols?: string[];
   currencies?: string[];
   clarificationAsked?: boolean;

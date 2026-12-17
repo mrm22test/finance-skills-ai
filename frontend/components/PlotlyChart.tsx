@@ -111,12 +111,6 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
     let cancelled = false;
 
     if (showJson) {
-      renderQueueRef.current = renderQueueRef.current
-        .then(async () => {
-          const Plotly = await loadPlotly();
-          Plotly.purge(el);
-        })
-        .catch(() => {});
       return;
     }
 
@@ -301,38 +295,37 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
       </div>
 
       <div className="p-3">
-        {showJson ? (
+        {showJson && (
           <pre className="max-h-[420px] overflow-auto rounded-xl border border-slate-800 bg-slate-950/90 p-3 font-mono text-[11px] text-sky-200">
             {JSON.stringify(spec, null, 2)}
           </pre>
-        ) : (
-          <div className="relative">
-            {plotStatus === "loading" && (
-              <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-slate-950/40 text-xs text-slate-400">
-                Rendering interactive chart…
-              </div>
-            )}
-            {plotStatus === "error" && (
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
-                <span className="inline-flex items-center gap-2">
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-                  <span>
-                    Chart render failed{plotError ? `: ${plotError}` : "."} Switch to JSON Spec or retry.
-                  </span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setRetryNonce((n) => n + 1)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-900/50 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-800/60"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  Retry Chart
-                </button>
-              </div>
-            )}
-            <div ref={containerRef} className="min-h-[390px] w-full" />
-          </div>
         )}
+        <div className={showJson ? "hidden" : "relative"}>
+          {plotStatus === "loading" && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-slate-950/40 text-xs text-slate-400">
+              Rendering interactive chart…
+            </div>
+          )}
+          {plotStatus === "error" && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+              <span className="inline-flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>
+                  Chart render failed{plotError ? `: ${plotError}` : "."} Switch to JSON Spec or retry.
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-900/50 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-800/60"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry Chart
+              </button>
+            </div>
+          )}
+          <div ref={containerRef} className="min-h-[390px] w-full" />
+        </div>
       </div>
     </div>
   );

@@ -1020,3 +1020,42 @@ def test_compact_sse_chunk_drops_subgraph_updates_and_duplicate_charts(tmp_path:
     slim_unstreamed = _compact_sse_chunk(root_update, charts_already_streamed=False)
     assert slim_unstreamed is not None
     assert len(slim_unstreamed["data"]["synthesize"]["chart_specs"]) == 1
+
+
+def test_prior_turns_fallback_sanitized_and_preserves_followup_context(tmp_path: Path) -> None:
+    from src.api.app import _sanitize_prior_turns_fallback
+
+    sanitized = _sanitize_prior_turns_fallback(
+        [
+            {"query": ""},  # skipped
+            {
+                "query": "Compare Q3 internal SaaS ARR",
+                "fiscal_quarter": "2026-Q3",
+                "resolved_symbols": ["DDOG"],
+                "currencies": ["USD"],
+                "selected_branches": ["sql_branch", "web_branch"],
+                "summary": "Q3 ARR is $13.72M",
+            },
+        ]
+    )
+    assert len(sanitized) == 1
+    assert sanitized[0]["fiscal_quarter"] == "2026-Q3"
+    assert sanitized[0]["resolved_symbols"] == ["DDOG"]
+
+    app = create_app(_make_test_settings(tmp_path))
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/v1/analyze",
+            json={
+                "tenant_id": "t-cold",
+                "user_id": "u-cold",
+                "session_id": "cold-session",
+                "query": "What about 2026-Q2?",
+                "include_chart": False,
+                "prior_turns_fallback": sanitized,
+            },
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["clarification_questions"] == []
+        assert data["kpi_summary"] is not None
