@@ -39,7 +39,6 @@ class Settings(BaseSettings):
     market_cache_ttl_seconds: int = 900
 
     database_url: str | None = None
-    api_auth_token: str | None = None
     app_auth_username: str | None = None
     app_auth_password: str | None = None
     session_ttl_seconds: int = 43200
@@ -57,10 +56,10 @@ class Settings(BaseSettings):
         return self.llm_api_key or self.gemini_api_key or self.openai_api_key
 
     def is_auth_required(self) -> bool:
-        return bool(self.api_auth_token or (self.app_auth_username and self.app_auth_password))
+        return bool(self.app_auth_username and self.app_auth_password)
 
     def has_credential_login(self) -> bool:
-        return bool(self.app_auth_username and self.app_auth_password)
+        return self.is_auth_required()
 
     sec_edgar_user_agent: str = "DamcoFinanceAudit/1.0 (finops-eng@example.com)"
     sec_max_rps: float = 8.0

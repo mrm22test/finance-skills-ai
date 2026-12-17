@@ -250,8 +250,14 @@ def test_vercel_entrypoint_and_security_probe_endpoints(tmp_path: Path) -> None:
         assert bad_ssrf["allowed"] is False
 
 
-def test_security_headers_bearer_auth_and_mounted_mcp(tmp_path: Path) -> None:
-    app = create_app(_make_test_settings(tmp_path, api_auth_token="prod-token-123"))
+def test_security_headers_session_auth_and_mounted_mcp(tmp_path: Path) -> None:
+    app = create_app(
+        _make_test_settings(
+            tmp_path,
+            app_auth_username="reviewer",
+            app_auth_password="strong-password-123",
+        )
+    )
     with TestClient(app) as client:
         h = client.get("/api/v1/health")
         assert h.status_code == 200
@@ -259,18 +265,23 @@ def test_security_headers_bearer_auth_and_mounted_mcp(tmp_path: Path) -> None:
         assert h.headers["X-Frame-Options"] == "DENY"
         assert "X-Request-ID" in h.headers
         assert h.json()["auth_required"] is True
+        assert h.json()["login_mode"] == "credentials"
 
-        # Missing Bearer token rejected with 401
+        # Unauthenticated request rejected with 401
         unauth = client.post(
             "/api/v1/analyze",
             json={"tenant_id": "t", "user_id": "u", "session_id": "s", "query": "Show Q3 ARR"},
         )
         assert unauth.status_code == 401
 
-        # Valid Bearer token succeeds + routes Snowflake ticker
+        # Credential login sets HttpOnly cookie and unlocks endpoints
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "reviewer", "password": "strong-password-123"},
+        )
+        assert login.status_code == 200
         authed = client.post(
             "/api/v1/analyze",
-            headers={"Authorization": "Bearer prod-token-123"},
             json={
                 "tenant_id": "t",
                 "user_id": "u",

@@ -234,8 +234,6 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     ) -> str | None:
         if authorization and authorization.lower().startswith("bearer "):
             presented = authorization[7:].strip()
-            if cfg.api_auth_token and hmac.compare_digest(presented, cfg.api_auth_token):
-                return "api-token"
             sub = _verify_session_token(presented, cfg.app_secret_key)
             if sub:
                 return sub
@@ -267,7 +265,6 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             db_path=cfg.sqlite_db_path,
             dataset_store=shared_dataset_store,
             allowed_origins=cfg.allowed_origins_set(),
-            bearer_token=cfg.api_auth_token,
         ),
     )
     app.mount(
@@ -276,7 +273,6 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             user_agent=cfg.sec_edgar_user_agent,
             allowed_origins=cfg.allowed_origins_set(),
             max_rps=cfg.sec_max_rps,
-            bearer_token=cfg.api_auth_token,
         ),
     )
     app.mount(
@@ -286,7 +282,6 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             brave_api_key=cfg.brave_api_key,
             allowed_origins=cfg.allowed_origins_set(),
             dataset_store=shared_dataset_store,
-            bearer_token=cfg.api_auth_token,
         ),
     )
 
@@ -294,11 +289,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/health")
     async def health() -> dict[str, Any]:
         runtime: FinanceOrchestratorRuntime = app.state.runtime
-        login_mode = (
-            "credentials"
-            if cfg.has_credential_login()
-            else ("token" if cfg.api_auth_token else "none")
-        )
+        login_mode = "credentials" if cfg.is_auth_required() else "none"
         return {
             "status": "ok",
             "environment": cfg.app_env,
@@ -314,11 +305,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        login_mode = (
-            "credentials"
-            if cfg.has_credential_login()
-            else ("token" if cfg.api_auth_token else "none")
-        )
+        login_mode = "credentials" if cfg.is_auth_required() else "none"
         if not cfg.is_auth_required():
             return {
                 "auth_required": False,
@@ -345,9 +332,6 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             pass_ok = hmac.compare_digest(req.password, cfg.app_auth_password or "")
             if user_ok and pass_ok:
                 matched_user = cfg.app_auth_username
-        if matched_user is None and cfg.api_auth_token:
-            if hmac.compare_digest(req.password.strip(), cfg.api_auth_token):
-                matched_user = req.username.strip() or "api-user"
 
         if not matched_user:
             raise HTTPException(status_code=401, detail="Invalid username or password")

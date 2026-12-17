@@ -222,23 +222,17 @@ export default function HomePage() {
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [authenticated, setAuthenticated] = useState<boolean>(false);
-  const [loginMode, setLoginMode] = useState<"none" | "credentials" | "token">("none");
   const [authUsername, setAuthUsername] = useState<string | null>(null);
   const [loginUserInput, setLoginUserInput] = useState<string>("");
   const [loginPassInput, setLoginPassInput] = useState<string>("");
   const [loginBusy, setLoginBusy] = useState<boolean>(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [apiToken, setApiToken] = useState<string>("");
 
   const buildAuthHeaders = useCallback(
-    (extra?: Record<string, string>): Record<string, string> => {
-      const headers: Record<string, string> = { ...(extra ?? {}) };
-      if (apiToken.trim()) {
-        headers.Authorization = `Bearer ${apiToken.trim()}`;
-      }
-      return headers;
-    },
-    [apiToken]
+    (extra?: Record<string, string>): Record<string, string> => ({
+      ...(extra ?? {}),
+    }),
+    []
   );
 
   const refreshHealth = useCallback(async () => {
@@ -255,9 +249,6 @@ export default function HomePage() {
         setPersistenceMode(data.persistence ?? "sqlite");
         const reqAuth = Boolean(data.auth_required);
         setAuthRequired(reqAuth);
-        if (data.login_mode === "credentials" || data.login_mode === "token") {
-          setLoginMode(data.login_mode);
-        }
         if (!reqAuth) {
           setAuthenticated(true);
         }
@@ -267,13 +258,6 @@ export default function HomePage() {
         setAuthRequired(Boolean(me.auth_required));
         setAuthenticated(Boolean(me.authenticated));
         setAuthUsername(typeof me.username === "string" ? me.username : null);
-        if (
-          me.login_mode === "credentials" ||
-          me.login_mode === "token" ||
-          me.login_mode === "none"
-        ) {
-          setLoginMode(me.login_mode);
-        }
       }
     } catch {
       setEnvName("offline");
@@ -530,7 +514,6 @@ export default function HomePage() {
     } finally {
       setAuthenticated(false);
       setAuthUsername(null);
-      setApiToken("");
       setTurns([]);
       setSavedSessions([]);
       setAuditRecords([]);
@@ -1400,33 +1383,31 @@ export default function HomePage() {
           </div>
 
           <form onSubmit={handleLogin} className="space-y-4">
-            {loginMode === "credentials" && (
-              <div>
-                <label
-                  htmlFor="login-username"
-                  className="mb-1.5 block text-xs font-medium text-slate-300"
-                >
-                  Username
-                </label>
-                <input
-                  id="login-username"
-                  type="text"
-                  required
-                  autoComplete="username"
-                  value={loginUserInput}
-                  onChange={(e) => setLoginUserInput(e.target.value)}
-                  placeholder="Enter username"
-                  className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-                />
-              </div>
-            )}
+            <div>
+              <label
+                htmlFor="login-username"
+                className="mb-1.5 block text-xs font-medium text-slate-300"
+              >
+                Username
+              </label>
+              <input
+                id="login-username"
+                type="text"
+                required
+                autoComplete="username"
+                value={loginUserInput}
+                onChange={(e) => setLoginUserInput(e.target.value)}
+                placeholder="Enter username"
+                className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
 
             <div>
               <label
                 htmlFor="login-password"
                 className="mb-1.5 block text-xs font-medium text-slate-300"
               >
-                {loginMode === "token" ? "Access Token" : "Password"}
+                Password
               </label>
               <input
                 id="login-password"
@@ -1435,7 +1416,7 @@ export default function HomePage() {
                 autoComplete="current-password"
                 value={loginPassInput}
                 onChange={(e) => setLoginPassInput(e.target.value)}
-                placeholder={loginMode === "token" ? "Enter access token" : "Enter password"}
+                placeholder="Enter password"
                 className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
               />
             </div>
@@ -1626,20 +1607,6 @@ export default function HomePage() {
               );
             })}
           </div>
-
-          {authRequired && (
-            <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs">
-              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-              <span className="shrink-0 font-medium text-amber-200">API Bearer Token:</span>
-              <input
-                type="password"
-                value={apiToken}
-                onChange={(e) => setApiToken(e.target.value)}
-                placeholder="Paste API_AUTH_TOKEN to unlock analyze & audit endpoints"
-                className="flex-1 rounded-lg border border-amber-500/30 bg-slate-950/90 px-2.5 py-1 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
-              />
-            </div>
-          )}
 
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
             <div className="relative flex-1">
