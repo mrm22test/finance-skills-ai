@@ -981,3 +981,42 @@ def test_credential_login_cookie_auth_and_logout(tmp_path: Path) -> None:
         out = client.post("/api/v1/auth/logout")
         assert out.status_code == 200
         assert client.get("/api/v1/chats?tenant_id=t&user_id=u").status_code == 401
+
+
+def test_compact_sse_chunk_drops_subgraph_updates_and_duplicate_charts(tmp_path: Path) -> None:
+    from src.api.app import _compact_sse_chunk
+
+    assert _compact_sse_chunk(
+        {"type": "updates", "ns": ["synthesize:abc"], "data": {"agent": {"messages": ["huge"]}}},
+        charts_already_streamed=False,
+    ) is None
+
+    custom_chunk = {"type": "custom", "ns": ["synthesize:abc"], "data": {"event": "chart_spec", "data": {}}}
+    assert _compact_sse_chunk(custom_chunk, charts_already_streamed=True) == custom_chunk
+
+    root_update = {
+        "type": "updates",
+        "ns": [],
+        "data": {
+            "web_branch": {"web_findings": {"huge": [1, 2, 3]}},
+            "synthesize": {
+                "kpi_summary": {"nrr_pct": 118.4},
+                "chart_specs": [{"data": [1], "layout": {}}],
+                "chart_spec": {"data": [1], "layout": {}},
+                "draft_narrative": "draft",
+                "final_narrative": "final",
+                "audit_report": {"provenance_verified": True},
+            },
+        },
+    }
+    slim_streamed = _compact_sse_chunk(root_update, charts_already_streamed=True)
+    assert slim_streamed is not None
+    assert slim_streamed["data"]["web_branch"] == {"completed": True}
+    assert "chart_specs" not in slim_streamed["data"]["synthesize"]
+    assert "chart_spec" not in slim_streamed["data"]["synthesize"]
+    assert "draft_narrative" not in slim_streamed["data"]["synthesize"]
+    assert slim_streamed["data"]["synthesize"]["final_narrative"] == "final"
+
+    slim_unstreamed = _compact_sse_chunk(root_update, charts_already_streamed=False)
+    assert slim_unstreamed is not None
+    assert len(slim_unstreamed["data"]["synthesize"]["chart_specs"]) == 1

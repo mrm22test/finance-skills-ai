@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { BarChart3, Code2, ShieldCheck } from "lucide-react";
+import { AlertTriangle, BarChart3, Code2, RefreshCw, ShieldCheck } from "lucide-react";
 
 export interface PlotlySpec {
   data: Record<string, unknown>[];
@@ -14,6 +14,21 @@ export interface PlotlySpec {
     y_cols?: string[];
     series_col?: string | null;
   };
+}
+
+type PlotlyModule = typeof import("plotly.js-dist-min").default;
+let cachedPlotlyPromise: Promise<PlotlyModule> | null = null;
+
+function loadPlotly(): Promise<PlotlyModule> {
+  if (!cachedPlotlyPromise) {
+    cachedPlotlyPromise = import("plotly.js-dist-min")
+      .then((mod) => mod.default)
+      .catch((err) => {
+        cachedPlotlyPromise = null;
+        throw err;
+      });
+  }
+  return cachedPlotlyPromise;
 }
 
 function normalizeAxisTitle(
@@ -63,66 +78,99 @@ function normalizeChartTitle(rawTitle: unknown): Record<string, unknown> {
 
 export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const renderQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const renderTokenRef = useRef<number>(0);
   const [showJson, setShowJson] = useState(false);
+  const [plotStatus, setPlotStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [plotError, setPlotError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const traceCount = Array.isArray(spec.data) ? spec.data.length : 0;
   const isMultiSeries = traceCount > 1;
 
+  // Purge Plotly instance only on actual unmount to avoid async cleanup races on updates.
   useEffect(() => {
-    let active = true;
     const el = containerRef.current;
-    if (!el || !spec || showJson) return;
+    return () => {
+      renderTokenRef.current += 1;
+      if (!el) return;
+      renderQueueRef.current = renderQueueRef.current
+        .then(async () => {
+          const Plotly = await loadPlotly();
+          Plotly.purge(el);
+        })
+        .catch(() => {});
+    };
+  }, []);
 
-    (async () => {
-      const Plotly = (await import("plotly.js-dist-min")).default;
-      if (!active || !el) return;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !spec) return;
 
-      const darkTraces = (spec.data || []).map((trace) => {
-        if (trace.type === "waterfall") {
-          return {
-            ...trace,
-            cliponaxis: false,
-            increasing: { marker: { color: "#10B981" } },
-            decreasing: { marker: { color: "#F43F5E" } },
-            totals: { marker: { color: "#38BDF8" } },
-            connector: { line: { color: "#334155", width: 1.5, dash: "dot" } },
-            textfont: { color: "#E2E8F0", size: 12 },
-          };
-        }
-        return trace;
-      });
+    const token = ++renderTokenRef.current;
+    let cancelled = false;
 
-      const baseLayout = (spec.layout || {}) as Record<string, unknown>;
-      const baseXAxis =
-        baseLayout.xaxis && typeof baseLayout.xaxis === "object"
-          ? (baseLayout.xaxis as Record<string, unknown>)
-          : {};
-      const baseYAxis =
-        baseLayout.yaxis && typeof baseLayout.yaxis === "object"
-          ? (baseLayout.yaxis as Record<string, unknown>)
-          : {};
-      const baseLegend =
-        baseLayout.legend && typeof baseLayout.legend === "object"
-          ? (baseLayout.legend as Record<string, unknown>)
-          : {};
+    if (showJson) {
+      renderQueueRef.current = renderQueueRef.current
+        .then(async () => {
+          const Plotly = await loadPlotly();
+          Plotly.purge(el);
+        })
+        .catch(() => {});
+      return;
+    }
 
-      const showLegend =
-        typeof baseLayout.showlegend === "boolean"
-          ? baseLayout.showlegend
-          : isMultiSeries;
+    setPlotStatus("loading");
+    setPlotError(null);
 
-      const firstTraceX = Array.isArray(darkTraces[0]?.x)
-        ? (darkTraces[0].x as unknown[])
-        : [];
-      const hasManyCategories = firstTraceX.length >= 7;
+    const runPlot = async () => {
+      try {
+        const Plotly = await loadPlotly();
+        if (cancelled || token !== renderTokenRef.current || !containerRef.current) return;
 
-      const xTitle = normalizeAxisTitle(baseXAxis.title);
-      const yTitle = normalizeAxisTitle(baseYAxis.title);
+        const darkTraces = (spec.data || []).map((trace) => {
+          if (trace.type === "waterfall") {
+            return {
+              ...trace,
+              cliponaxis: false,
+              increasing: { marker: { color: "#10B981" } },
+              decreasing: { marker: { color: "#F43F5E" } },
+              totals: { marker: { color: "#38BDF8" } },
+              connector: { line: { color: "#334155", width: 1.5, dash: "dot" } },
+              textfont: { color: "#E2E8F0", size: 12 },
+            };
+          }
+          return trace;
+        });
 
-      await Plotly.newPlot(
-        el,
-        darkTraces,
-        {
+        const baseLayout = (spec.layout || {}) as Record<string, unknown>;
+        const baseXAxis =
+          baseLayout.xaxis && typeof baseLayout.xaxis === "object"
+            ? (baseLayout.xaxis as Record<string, unknown>)
+            : {};
+        const baseYAxis =
+          baseLayout.yaxis && typeof baseLayout.yaxis === "object"
+            ? (baseLayout.yaxis as Record<string, unknown>)
+            : {};
+        const baseLegend =
+          baseLayout.legend && typeof baseLayout.legend === "object"
+            ? (baseLayout.legend as Record<string, unknown>)
+            : {};
+
+        const showLegend =
+          typeof baseLayout.showlegend === "boolean"
+            ? baseLayout.showlegend
+            : isMultiSeries;
+
+        const firstTraceX = Array.isArray(darkTraces[0]?.x)
+          ? (darkTraces[0].x as unknown[])
+          : [];
+        const hasManyCategories = firstTraceX.length >= 7;
+
+        const xTitle = normalizeAxisTitle(baseXAxis.title);
+        const yTitle = normalizeAxisTitle(baseYAxis.title);
+
+        const layoutPayload: Record<string, unknown> = {
           ...baseLayout,
           title: normalizeChartTitle(baseLayout.title),
           font: { color: "#CBD5E1", size: 12, family: "Inter, system-ui, sans-serif" },
@@ -167,24 +215,54 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
             r: 24,
             b: showLegend ? (hasManyCategories ? 130 : 100) : 64,
           },
-        },
-        {
+        };
+
+        const configPayload = {
           responsive: true,
           displaylogo: false,
           modeBarButtonsToRemove: ["lasso2d", "select2d"],
-        }
-      );
-    })();
+        };
 
-    return () => {
-      active = false;
-      if (el) {
-        import("plotly.js-dist-min")
-          .then((mod) => mod.default.purge(el))
-          .catch(() => {});
+        if (typeof Plotly.react === "function") {
+          await Plotly.react(el, darkTraces, layoutPayload, configPayload);
+        } else {
+          await Plotly.newPlot(el, darkTraces, layoutPayload, configPayload);
+        }
+
+        if (!cancelled && token === renderTokenRef.current) {
+          setPlotStatus("ready");
+          setPlotError(null);
+        }
+      } catch (err) {
+        if (!cancelled && token === renderTokenRef.current) {
+          setPlotStatus("error");
+          setPlotError(err instanceof Error ? err.message : "Failed to render chart");
+        }
       }
     };
-  }, [spec, showJson, isMultiSeries]);
+
+    renderQueueRef.current = renderQueueRef.current.then(runPlot, runPlot);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => {
+        if (cancelled) return;
+        loadPlotly()
+          .then((Plotly) => {
+            if (!cancelled && containerRef.current && Plotly.Plots?.resize) {
+              Plotly.Plots.resize(containerRef.current);
+            }
+          })
+          .catch(() => {});
+      });
+      observer.observe(el);
+    }
+
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+    };
+  }, [spec, showJson, isMultiSeries, retryNonce]);
 
   return (
     <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/65 shadow-xl shadow-black/30 backdrop-blur-sm">
@@ -228,7 +306,32 @@ export function PlotlyChart({ spec }: { spec: PlotlySpec }) {
             {JSON.stringify(spec, null, 2)}
           </pre>
         ) : (
-          <div ref={containerRef} className="min-h-[390px] w-full" />
+          <div className="relative">
+            {plotStatus === "loading" && (
+              <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-slate-950/40 text-xs text-slate-400">
+                Rendering interactive chart…
+              </div>
+            )}
+            {plotStatus === "error" && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+                <span className="inline-flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                  <span>
+                    Chart render failed{plotError ? `: ${plotError}` : "."} Switch to JSON Spec or retry.
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRetryNonce((n) => n + 1)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-900/50 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-800/60"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry Chart
+                </button>
+              </div>
+            )}
+            <div ref={containerRef} className="min-h-[390px] w-full" />
+          </div>
         )}
       </div>
     </div>

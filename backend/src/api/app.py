@@ -116,6 +116,58 @@ def _verify_session_token(token: str | None, secret_key: str) -> str | None:
     return sub or None
 
 
+def _compact_sse_chunk(chunk: Any, *, charts_already_streamed: bool) -> dict[str, Any] | None:
+    """Drop redundant internal subgraph state updates and oversized duplicate chart blobs from SSE."""
+    if not isinstance(chunk, dict):
+        return None
+    if chunk.get("type") != "updates":
+        return chunk
+
+    ns = chunk.get("ns")
+    if ns:
+        # Subgraph internal updates repeat huge message histories and raw tables already captured via custom events.
+        return None
+
+    data = chunk.get("data")
+    if not isinstance(data, dict):
+        return chunk
+
+    compact_data: dict[str, Any] = {}
+    for node_name, node_payload in data.items():
+        if not isinstance(node_payload, dict):
+            compact_data[node_name] = node_payload
+            continue
+
+        if node_name == "synthesize":
+            slim_synth: dict[str, Any] = {}
+            for key in ("kpi_summary", "final_narrative", "audit_report", "dataset_refs"):
+                if key in node_payload and node_payload[key] is not None:
+                    slim_synth[key] = node_payload[key]
+            if not charts_already_streamed:
+                if node_payload.get("chart_specs"):
+                    slim_synth["chart_specs"] = node_payload["chart_specs"]
+                elif node_payload.get("chart_spec"):
+                    slim_synth["chart_spec"] = node_payload["chart_spec"]
+            compact_data[node_name] = slim_synth
+        elif node_name == "clarify":
+            compact_data[node_name] = {
+                k: node_payload[k]
+                for k in ("clarification_questions", "final_narrative")
+                if k in node_payload
+            }
+        elif node_name == "hitl_gate":
+            compact_data[node_name] = {
+                k: node_payload[k]
+                for k in ("hitl_decision",)
+                if k in node_payload
+            }
+        else:
+            # sql_branch, web_branch, kpi_branch: preserve node completion key without giant raw messages/rows.
+            compact_data[node_name] = {"completed": True}
+
+    return {**chunk, "data": compact_data}
+
+
 def _build_initial_state(
     *,
     trace_id: str,
@@ -584,7 +636,12 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
                         if await request.is_disconnected():
                             logger.warning("[stream] Client disconnected trace=%s", trace_id[:12])
                             break
-                        yield {"event": "langgraph", "data": json.dumps(chunk, default=str)}
+                        wire_chunk = _compact_sse_chunk(
+                            chunk,
+                            charts_already_streamed=bool(collector.chart_specs),
+                        )
+                        if wire_chunk is not None:
+                            yield {"event": "langgraph", "data": json.dumps(wire_chunk, default=str)}
                 elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
                 collector.mark_completed(elapsed_ms)
 
@@ -685,7 +742,11 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 
         return EventSourceResponse(
             event_generator(),
-            headers={"X-Accel-Buffering": "no"},
+            ping=5,
+            headers={
+                "X-Accel-Buffering": "no",
+                "Cache-Control": "no-cache, no-transform",
+            },
         )
     
     @app.get("/api/v1/assets/img/{opaque_id}", dependencies=[Depends(verify_api_auth)])

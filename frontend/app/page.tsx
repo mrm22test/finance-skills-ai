@@ -1129,10 +1129,20 @@ export default function HomePage() {
           const synth = chunk.data.synthesize;
           if (synth) {
             if (synth.kpi_summary) setKpi(synth.kpi_summary);
-            if (Array.isArray(synth.chart_specs) && synth.chart_specs.length > 0) {
-              setChartSpecs(synth.chart_specs);
-            } else if (synth.chart_spec) {
-              setChartSpecs([synth.chart_spec]);
+            const incomingCharts =
+              Array.isArray(synth.chart_specs) && synth.chart_specs.length > 0
+                ? (synth.chart_specs as PlotlySpec[])
+                : synth.chart_spec
+                  ? [synth.chart_spec as PlotlySpec]
+                  : [];
+            if (incomingCharts.length > 0) {
+              setChartSpecs((prev) => {
+                const existingKeys = new Set(prev.map(chartKey));
+                const additions = incomingCharts.filter(
+                  (c) => !existingKeys.has(chartKey(c))
+                );
+                return additions.length === 0 ? prev : [...prev, ...additions];
+              });
             }
             if (synth.final_narrative) setNarrative(synth.final_narrative);
           }
