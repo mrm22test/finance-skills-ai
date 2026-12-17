@@ -219,7 +219,15 @@ export default function HomePage() {
   const [historyLoading, setHistoryLoading] = useState<boolean>(false);
   const [savedSessions, setSavedSessions] = useState<SavedChatSessionSummary[]>([]);
 
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
+  const [authenticated, setAuthenticated] = useState<boolean>(false);
+  const [loginMode, setLoginMode] = useState<"none" | "credentials" | "token">("none");
+  const [authUsername, setAuthUsername] = useState<string | null>(null);
+  const [loginUserInput, setLoginUserInput] = useState<string>("");
+  const [loginPassInput, setLoginPassInput] = useState<string>("");
+  const [loginBusy, setLoginBusy] = useState<boolean>(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const [apiToken, setApiToken] = useState<string>("");
 
   const buildAuthHeaders = useCallback(
@@ -235,17 +243,42 @@ export default function HomePage() {
 
   const refreshHealth = useCallback(async () => {
     try {
-      const res = await fetch("/api/v1/health");
-      if (res.ok) {
-        const data = await res.json();
+      const [healthRes, meRes] = await Promise.all([
+        fetch("/api/v1/health", { credentials: "include" }),
+        fetch("/api/v1/auth/me", { credentials: "include" }).catch(() => null),
+      ]);
+      if (healthRes.ok) {
+        const data = await healthRes.json();
         setVerifiedSkills(data.verified_skills ?? {});
         setEnvName(data.environment ?? "unknown");
         setLlmMode(data.llm_mode ?? "offline-deterministic");
         setPersistenceMode(data.persistence ?? "sqlite");
-        setAuthRequired(Boolean(data.auth_required));
+        const reqAuth = Boolean(data.auth_required);
+        setAuthRequired(reqAuth);
+        if (data.login_mode === "credentials" || data.login_mode === "token") {
+          setLoginMode(data.login_mode);
+        }
+        if (!reqAuth) {
+          setAuthenticated(true);
+        }
+      }
+      if (meRes && meRes.ok) {
+        const me = await meRes.json();
+        setAuthRequired(Boolean(me.auth_required));
+        setAuthenticated(Boolean(me.authenticated));
+        setAuthUsername(typeof me.username === "string" ? me.username : null);
+        if (
+          me.login_mode === "credentials" ||
+          me.login_mode === "token" ||
+          me.login_mode === "none"
+        ) {
+          setLoginMode(me.login_mode);
+        }
       }
     } catch {
       setEnvName("offline");
+    } finally {
+      setAuthChecked(true);
     }
   }, []);
 
@@ -253,8 +286,13 @@ export default function HomePage() {
     async (sid: string) => {
       try {
         const res = await fetch(`/api/v1/audit/${TENANT_ID}/${USER_ID}/${sid}`, {
+          credentials: "include",
           headers: buildAuthHeaders(),
         });
+        if (res.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           setAuditRecords(data.records ?? []);
@@ -275,8 +313,13 @@ export default function HomePage() {
         limit: "50",
       });
       const res = await fetch(`/api/v1/chats?${params.toString()}`, {
+        credentials: "include",
         headers: buildAuthHeaders(),
       });
+      if (res.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setSavedSessions(Array.isArray(data.sessions) ? data.sessions : []);
@@ -309,6 +352,7 @@ export default function HomePage() {
       setErrorState(null);
       try {
         const res = await fetch(`/api/v1/chats/${TENANT_ID}/${USER_ID}/${sid}`, {
+          credentials: "include",
           headers: buildAuthHeaders(),
         });
         if (!res.ok) {
@@ -414,6 +458,7 @@ export default function HomePage() {
       try {
         const res = await fetch(`/api/v1/chats/${TENANT_ID}/${USER_ID}/${sid}`, {
           method: "DELETE",
+          credentials: "include",
           headers: buildAuthHeaders(),
         });
         if (res.ok) {
@@ -431,6 +476,11 @@ export default function HomePage() {
 
   useEffect(() => {
     refreshHealth();
+  }, [refreshHealth]);
+
+  useEffect(() => {
+    if (!authChecked) return;
+    if (authRequired && !authenticated) return;
     refreshHistory();
     if (typeof window !== "undefined") {
       const urlSid = new URLSearchParams(window.location.search).get("session");
@@ -438,7 +488,54 @@ export default function HomePage() {
         loadSavedSession(urlSid);
       }
     }
-  }, [refreshHealth, refreshHistory, loadSavedSession]);
+  }, [authChecked, authRequired, authenticated, refreshHistory, loadSavedSession]);
+
+  async function handleLogin(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (loginBusy) return;
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: loginUserInput.trim(),
+          password: loginPassInput,
+        }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({ detail: "Invalid credentials" }));
+        setLoginError(extractErrorDetail(body, res.status));
+        return;
+      }
+      const data = await res.json();
+      setAuthUsername(typeof data.username === "string" ? data.username : loginUserInput.trim());
+      setAuthenticated(true);
+      setLoginPassInput("");
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await fetch("/api/v1/auth/logout", {
+        method: "POST",
+        credentials: "include",
+      });
+    } finally {
+      setAuthenticated(false);
+      setAuthUsername(null);
+      setApiToken("");
+      setTurns([]);
+      setSavedSessions([]);
+      setAuditRecords([]);
+    }
+  }
 
   async function runAnalysis(options?: {
     mode?: "new" | "followup";
@@ -553,6 +650,7 @@ export default function HomePage() {
     try {
       const streamRes = await fetch("/api/v1/analyze/stream", {
         method: "POST",
+        credentials: "include",
         headers: buildAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           tenant_id: TENANT_ID,
@@ -1126,6 +1224,7 @@ export default function HomePage() {
     try {
       const res = await fetch("/api/v1/analyze/resume", {
         method: "POST",
+        credentials: "include",
         headers: buildAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           tenant_id: TENANT_ID,
@@ -1274,6 +1373,94 @@ export default function HomePage() {
     };
   }, [turns, traceScope, running, errorState]);
 
+  if (authRequired && !authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#060A12] px-4 text-slate-200">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 px-6 py-5 text-sm">
+          Verifying session…
+        </div>
+      </div>
+    );
+  }
+
+  if (authRequired && !authenticated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#060A12] px-4 py-12 text-slate-100">
+        <div className="w-full max-w-md rounded-2xl border border-slate-800/90 bg-slate-900/80 p-7 shadow-2xl shadow-black/50 backdrop-blur-md">
+          <div className="mb-6 flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500/25 to-emerald-500/20 text-sky-400 ring-1 ring-sky-500/35">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-semibold text-white">FinOps Boundary AI</h1>
+              <p className="text-xs text-slate-400">
+                Sign in with authorized credentials to access the workbench
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={handleLogin} className="space-y-4">
+            {loginMode === "credentials" && (
+              <div>
+                <label
+                  htmlFor="login-username"
+                  className="mb-1.5 block text-xs font-medium text-slate-300"
+                >
+                  Username
+                </label>
+                <input
+                  id="login-username"
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={loginUserInput}
+                  onChange={(e) => setLoginUserInput(e.target.value)}
+                  placeholder="Enter username"
+                  className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div>
+              <label
+                htmlFor="login-password"
+                className="mb-1.5 block text-xs font-medium text-slate-300"
+              >
+                {loginMode === "token" ? "Access Token" : "Password"}
+              </label>
+              <input
+                id="login-password"
+                type="password"
+                required
+                autoComplete="current-password"
+                value={loginPassInput}
+                onChange={(e) => setLoginPassInput(e.target.value)}
+                placeholder={loginMode === "token" ? "Enter access token" : "Enter password"}
+                className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+
+            {loginError && (
+              <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+                <XCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>{loginError}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={loginBusy}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
+            >
+              <Lock className="h-4 w-4" />
+              {loginBusy ? "Signing in…" : "Sign In"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen">
       {/* Top Sticky Navigation Bar */}
@@ -1374,6 +1561,17 @@ export default function HomePage() {
                 <ChevronDown className="h-3.5 w-3.5" />
               )}
             </button>
+
+            {authRequired && authenticated && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-rose-500/40 hover:text-rose-200"
+              >
+                <Lock className="h-3.5 w-3.5 text-amber-400" />
+                <span>Sign Out{authUsername ? ` (${authUsername})` : ""}</span>
+              </button>
+            )}
           </div>
         </div>
 

@@ -345,3 +345,80 @@ test("Clarification options render clickable pills and submit follow-ups on the 
     "Compare HDFCBANK.NS and ICICIBANK.NS on NSE (INR) across 6Q fundamentals and 1Y price momentum"
   );
 });
+
+test("Login gate blocks workbench until valid credentials are submitted", async ({ page }) => {
+  let loggedIn = false;
+
+  await page.route("**/api/v1/health", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "ok",
+        environment: "production",
+        llm_mode: "live:gemini-3.1-flash-lite",
+        auth_required: true,
+        login_mode: "credentials",
+        verified_skills: {},
+      }),
+    });
+  });
+
+  await page.route("**/api/v1/auth/me", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        auth_required: true,
+        authenticated: loggedIn,
+        username: loggedIn ? "damco-reviewer" : null,
+        login_mode: "credentials",
+      }),
+    });
+  });
+
+  await page.route("**/api/v1/auth/login", async (route) => {
+    const body = (route.request().postDataJSON() ?? {}) as {
+      username?: string;
+      password?: string;
+    };
+    if (body.username === "damco-reviewer" && body.password === "valid-pass-123") {
+      loggedIn = true;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: true, username: "damco-reviewer" }),
+      });
+    } else {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "Invalid username or password" }),
+      });
+    }
+  });
+
+  await page.route("**/api/v1/chats**", async (route) => {
+    await route.fulfill({
+      status: loggedIn ? 200 : 401,
+      contentType: "application/json",
+      body: JSON.stringify(loggedIn ? { sessions: [] } : { detail: "Authentication required" }),
+    });
+  });
+
+  await page.goto("/");
+  await expect(
+    page.getByText(/Sign in with authorized credentials to access the workbench/i)
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run Analysis" })).toHaveCount(0);
+
+  await page.getByLabel("Username").fill("damco-reviewer");
+  await page.getByLabel("Password").fill("wrong-pass");
+  await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page.getByText("Invalid username or password")).toBeVisible();
+
+  await page.getByLabel("Password").fill("valid-pass-123");
+  await page.getByRole("button", { name: "Sign In" }).click();
+  await expect(page.getByRole("button", { name: "Run Analysis" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Sign Out \(damco-reviewer\)/i })).toBeVisible();
+});

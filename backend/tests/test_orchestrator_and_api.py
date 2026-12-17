@@ -900,3 +900,73 @@ def test_ambiguous_queries_clarify_instead_of_falling_back_to_unrelated_data(
     import asyncio
 
     asyncio.run(_check_strict_exchange())
+
+
+def test_credential_login_cookie_auth_and_logout(tmp_path: Path) -> None:
+    cfg = _make_test_settings(tmp_path)
+    cfg.app_auth_username = "damco-reviewer"
+    cfg.app_auth_password = "Strong-Demo-Password-99!"
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        # Health & auth/me stay reachable without auth and report auth_required=True
+        h = client.get("/api/v1/health")
+        assert h.status_code == 200
+        assert h.json()["auth_required"] is True
+        assert h.json()["login_mode"] == "credentials"
+
+        me_before = client.get("/api/v1/auth/me")
+        assert me_before.status_code == 200
+        assert me_before.json()["authenticated"] is False
+
+        # Protected endpoints reject unauthenticated callers
+        assert client.get("/api/v1/audit/t/u/s").status_code == 401
+        assert client.get("/api/v1/chats?tenant_id=t&user_id=u").status_code == 401
+        assert (
+            client.post(
+                "/api/v1/analyze",
+                json={"tenant_id": "t", "user_id": "u", "session_id": "s", "query": "Show Q3 ARR"},
+            ).status_code
+            == 401
+        )
+
+        # Wrong password fails cleanly with 401
+        bad_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "damco-reviewer", "password": "wrong-password"},
+        )
+        assert bad_login.status_code == 401
+
+        # Valid login issues HttpOnly signed session cookie and unlocks API endpoints
+        ok_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "damco-reviewer", "password": "Strong-Demo-Password-99!"},
+        )
+        assert ok_login.status_code == 200
+        assert ok_login.json()["authenticated"] is True
+        assert "finops_session" in client.cookies
+
+        me_after = client.get("/api/v1/auth/me")
+        assert me_after.status_code == 200
+        assert me_after.json()["authenticated"] is True
+        assert me_after.json()["username"] == "damco-reviewer"
+
+        assert client.get("/api/v1/chats?tenant_id=t&user_id=u").status_code == 200
+        assert (
+            client.post(
+                "/api/v1/analyze",
+                json={
+                    "tenant_id": "t",
+                    "user_id": "u",
+                    "session_id": "s-auth",
+                    "query": "Calculate Q3 internal SaaS ARR",
+                    "include_chart": False,
+                },
+            ).status_code
+            == 200
+        )
+
+        # Logout invalidates session cookie
+        out = client.post("/api/v1/auth/logout")
+        assert out.status_code == 200
+        assert client.get("/api/v1/chats?tenant_id=t&user_id=u").status_code == 401

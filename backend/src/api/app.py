@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -71,6 +73,47 @@ class SQLProbeRequest(BaseModel):
 
 class SSRFProbeRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=2000)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(default="", max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+SESSION_COOKIE_NAME = "finops_session"
+
+
+def _issue_session_token(username: str, secret_key: str, ttl_seconds: int) -> tuple[str, int]:
+    now_ts = int(time.time())
+    exp_ts = now_ts + max(60, ttl_seconds)
+    payload = {"sub": username, "iat": now_ts, "exp": exp_ts}
+    payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    sig = hmac.new(secret_key.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{sig}", exp_ts
+
+
+def _verify_session_token(token: str | None, secret_key: str) -> str | None:
+    if not token or "." not in token:
+        return None
+    payload_b64, sig = token.split(".", 1)
+    expected_sig = hmac.new(
+        secret_key.encode("utf-8"),
+        payload_b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected_sig, sig):
+        return None
+    padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return None
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or int(exp) <= int(time.time()):
+        return None
+    sub = str(payload.get("sub") or "").strip()
+    return sub or None
 
 
 def _build_initial_state(
@@ -185,17 +228,38 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    def verify_api_auth(authorization: str | None = Header(default=None)) -> None:
-        if not cfg.api_auth_token:
-            return
-        expected = f"Bearer {cfg.api_auth_token}"
-        if not authorization or not hmac.compare_digest(authorization, expected):
-            raise HTTPException(status_code=401, detail="Invalid or missing API Bearer token")
+    def _authenticated_user(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> str | None:
+        if authorization and authorization.lower().startswith("bearer "):
+            presented = authorization[7:].strip()
+            if cfg.api_auth_token and hmac.compare_digest(presented, cfg.api_auth_token):
+                return "api-token"
+            sub = _verify_session_token(presented, cfg.app_secret_key)
+            if sub:
+                return sub
+        cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+        return _verify_session_token(cookie_token, cfg.app_secret_key)
 
-    def verify_security_sandbox(authorization: str | None = Header(default=None)) -> None:
+    def verify_api_auth(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> str:
+        if not cfg.is_auth_required():
+            return "anonymous"
+        user = _authenticated_user(request, authorization)
+        if not user:
+            raise HTTPException(status_code=401, detail="Authentication required. Sign in to continue.")
+        return user
+
+    def verify_security_sandbox(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> None:
         if cfg.app_env.lower() == "production" and not cfg.enable_security_sandbox:
             raise HTTPException(status_code=403, detail="Security sandbox is disabled")
-        verify_api_auth(authorization)
+        verify_api_auth(request, authorization)
 
     app.mount(
         "/api/mcp/postgres",
@@ -230,14 +294,89 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/health")
     async def health() -> dict[str, Any]:
         runtime: FinanceOrchestratorRuntime = app.state.runtime
+        login_mode = (
+            "credentials"
+            if cfg.has_credential_login()
+            else ("token" if cfg.api_auth_token else "none")
+        )
         return {
             "status": "ok",
             "environment": cfg.app_env,
             "llm_mode": runtime.llm_mode,
-            "auth_required": bool(cfg.api_auth_token),
+            "auth_required": cfg.is_auth_required(),
+            "login_mode": login_mode,
             "persistence": "postgres" if cfg.database_url else "sqlite",
             "verified_skills": {name: s.sha256 for name, s in runtime.registry.skills.items()},
         }
+
+    @app.get("/api/v1/auth/me")
+    async def auth_me(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        login_mode = (
+            "credentials"
+            if cfg.has_credential_login()
+            else ("token" if cfg.api_auth_token else "none")
+        )
+        if not cfg.is_auth_required():
+            return {
+                "auth_required": False,
+                "authenticated": True,
+                "username": "anonymous",
+                "login_mode": "none",
+            }
+        user = _authenticated_user(request, authorization)
+        return {
+            "auth_required": True,
+            "authenticated": bool(user),
+            "username": user,
+            "login_mode": login_mode,
+        }
+
+    @app.post("/api/v1/auth/login")
+    async def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not cfg.is_auth_required():
+            return {"authenticated": True, "username": "anonymous", "expires_at": None}
+
+        matched_user: str | None = None
+        if cfg.has_credential_login():
+            user_ok = hmac.compare_digest(req.username.strip(), cfg.app_auth_username or "")
+            pass_ok = hmac.compare_digest(req.password, cfg.app_auth_password or "")
+            if user_ok and pass_ok:
+                matched_user = cfg.app_auth_username
+        if matched_user is None and cfg.api_auth_token:
+            if hmac.compare_digest(req.password.strip(), cfg.api_auth_token):
+                matched_user = req.username.strip() or "api-user"
+
+        if not matched_user:
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+
+        token, exp_ts = _issue_session_token(
+            matched_user,
+            cfg.app_secret_key,
+            cfg.session_ttl_seconds,
+        )
+        is_https = cfg.app_env.lower() == "production" or request.url.scheme == "https"
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=cfg.session_ttl_seconds,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+        return {
+            "authenticated": True,
+            "username": matched_user,
+            "expires_at": exp_ts,
+        }
+
+    @app.post("/api/v1/auth/logout")
+    async def auth_logout(response: Response) -> dict[str, Any]:
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return {"authenticated": False}
 
     @app.get("/api/v1/metrics")
     async def metrics() -> dict[str, Any]:
@@ -565,7 +704,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             headers={"X-Accel-Buffering": "no"},
         )
     
-    @app.get("/api/v1/assets/img/{opaque_id}")
+    @app.get("/api/v1/assets/img/{opaque_id}", dependencies=[Depends(verify_api_auth)])
     async def get_proxied_image(opaque_id: str) -> Response:
         asset = app.state.runtime.image_proxy.get_asset(opaque_id)
         if asset is None:
