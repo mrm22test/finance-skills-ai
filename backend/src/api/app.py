@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -624,24 +625,50 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
             }
             try:
                 async with app.state.thread_mutex.acquire(thread_id):
-                    async for chunk in app.state.graph.astream(
-                        initial_state,
-                        config=config,
-                        stream_mode=["updates", "custom"],
-                        subgraphs=True,
-                        version="v2",
-                        durability="sync",
-                    ):
-                        collector.observe_chunk(chunk)
-                        if await request.is_disconnected():
-                            logger.warning("[stream] Client disconnected trace=%s", trace_id[:12])
-                            break
-                        wire_chunk = _compact_sse_chunk(
-                            chunk,
-                            charts_already_streamed=bool(collector.chart_specs),
-                        )
-                        if wire_chunk is not None:
-                            yield {"event": "langgraph", "data": json.dumps(wire_chunk, default=str)}
+                    chunk_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+                    async def _pump_stream() -> None:
+                        try:
+                            async for chunk in app.state.graph.astream(
+                                initial_state,
+                                config=config,
+                                stream_mode=["updates", "custom"],
+                                subgraphs=True,
+                                version="v2",
+                                durability="sync",
+                            ):
+                                await chunk_queue.put(("chunk", chunk))
+                            await chunk_queue.put(("end", None))
+                        except BaseException as pump_exc:
+                            await chunk_queue.put(("error", pump_exc))
+
+                    pump_task = asyncio.create_task(_pump_stream())
+                    try:
+                        while True:
+                            if await request.is_disconnected():
+                                logger.warning("[stream] Client disconnected trace=%s", trace_id[:12])
+                                pump_task.cancel()
+                                break
+                            try:
+                                kind, item = await asyncio.wait_for(chunk_queue.get(), timeout=3.0)
+                            except asyncio.TimeoutError:
+                                yield {"event": "heartbeat", "data": json.dumps({"ts": utc_now_iso()})}
+                                continue
+                            if kind == "end":
+                                break
+                            if kind == "error":
+                                raise item
+                            collector.observe_chunk(item)
+                            wire_chunk = _compact_sse_chunk(
+                                item,
+                                charts_already_streamed=bool(collector.chart_specs),
+                            )
+                            if wire_chunk is not None:
+                                yield {"event": "langgraph", "data": json.dumps(wire_chunk, default=str)}
+                    finally:
+                        if not pump_task.done():
+                            pump_task.cancel()
+                        await asyncio.gather(pump_task, return_exceptions=True)
                 elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 1)
                 collector.mark_completed(elapsed_ms)
 

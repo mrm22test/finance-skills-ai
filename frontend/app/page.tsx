@@ -629,6 +629,7 @@ export default function HomePage() {
     setActiveTab("briefing");
 
     let streamFailed = false;
+    let streamTraceId: string | null = null;
 
     try {
       const streamRes = await fetch("/api/v1/analyze/stream", {
@@ -721,7 +722,12 @@ export default function HomePage() {
         const nowIso = new Date().toISOString();
         const offsetMs = Math.max(0, Date.now() - runStartedMs);
 
+        if (frameEvent === "heartbeat") {
+          return;
+        }
+
         if (frameEvent === "meta") {
+          streamTraceId = typeof chunk.trace_id === "string" && chunk.trace_id ? chunk.trace_id : null;
           setTelemetry((prev) => ({
             ...prev,
             traceId: chunk.trace_id,
@@ -1185,6 +1191,41 @@ export default function HomePage() {
       }
       await Promise.all([refreshAudit(sid), refreshHistory()]);
     } catch (err) {
+      let recovered = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 1500 : 2500));
+        try {
+          const histRes = await fetch(`/api/v1/chats/${TENANT_ID}/${USER_ID}/${sid}`, {
+            credentials: "include",
+            headers: buildAuthHeaders(),
+            cache: "no-store",
+          });
+          if (!histRes.ok) continue;
+          const histData = await histRes.json();
+          const savedRuns = Array.isArray(histData.runs) ? histData.runs : [];
+          const matched = savedRuns.find(
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            (r: any, rIdx: number) =>
+              r &&
+              typeof r === "object" &&
+              (streamTraceId
+                ? r.trace_id === streamTraceId
+                : rIdx === savedRuns.length - 1 && r.query === activeQuery) &&
+              r.status &&
+              r.status !== "running" &&
+              r.status !== "error"
+          );
+          if (matched) {
+            await loadSavedSession(sid);
+            recovered = true;
+            break;
+          }
+        } catch {
+          // ignore transient poll error and fall back to Execution Error
+        }
+      }
+      if (recovered) return;
+
       const detail = err instanceof Error ? err.message : String(err);
       setErrorState({
         title: "Execution Error",
