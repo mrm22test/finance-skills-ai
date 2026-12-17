@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Typed runtime configuration loaded from environment or .env."""
 
     model_config = SettingsConfigDict(
-        env_file=(str(PROJECT_ROOT / ".env"), ".env"),
+        env_file=None if IS_VERCEL else (str(PROJECT_ROOT / ".env"), ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
